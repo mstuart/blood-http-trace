@@ -1,36 +1,12 @@
 # blood-http-trace
 
-Measure how much time an HTTP operation spends making requests and waiting between attempts. Record a response or failure for each attempt, then inspect the timeline or render a summary for your logs.
+[![Blood checks](https://github.com/mstuart/blood-http-trace/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/mstuart/blood-http-trace/actions/workflows/check.yml)
 
-The `httptrace` package takes monotonic timestamps in milliseconds from your application. It accepts only numeric status codes, timestamps, and fixed labels. URLs, headers, bodies, and raw error messages stay out of the trace.
+Measure how long an HTTP operation spends in requests and between attempts. Supply monotonic timestamps in milliseconds from your Blood application.
 
-[Get started](docs/pages/start.md) · [Tracing guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](examples/)
-
-## Install in an application
-
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. The library has no package dependencies and requests no capabilities.
-
-Start with a Git checkout of `blood-http-trace`. If you downloaded a source archive, extract it to a new directory and create a local revision there first.
-
-```sh
-git init -b main
-git add -- src package.blood package.lock LICENSE
-git commit -m "Import blood-http-trace 0.1.0"
-```
-
-From your application's root, replace the example path with the absolute path to your checkout. Use a path without spaces.
-
-```sh
-lib=/absolute/path/to/blood-http-trace
-blood pkg add "file://$lib" --name=httptrace --rev="$(git -C "$lib" rev-parse HEAD)"
-blood check --frozen
-```
-
-For a shared project, use a Git URL accessible to every developer and CI runner. The remote must contain the pinned commit. Commit `package.blood` and `package.lock` together.
+[Install](#install-in-an-application) · [Get started](docs/pages/start.md) · [Timing guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](#run-all-examples)
 
 ## Measure one request
-
-Save this test as `timeline_tests.blood` in your application's source directory. Change the namespace to match your package name.
 
 ```blood
 namespace examples
@@ -48,57 +24,73 @@ test "measure a completed request" {
 }
 ```
 
-Run `blood test --engine native --frozen`. The test uses fixed timestamps. In your application, read the same monotonic clock at each event. If your HTTP client only reports a buffered response, skip `first_byte()`.
-
-The call to `trace.render()` returns these two lines.
+The first byte arrived after 12 ms. The response took 30 ms. The offsets in `trace.render()` start at zero.
 
 ```text
 finished attempts=1 retries=0 redirects=0 elapsed=30ms active=30ms wait=0ms
 #1 +0ms GET duration=30ms wait=0ms ttfb=12ms status=200
 ```
 
-The first byte arrived after 12 ms. The complete response took 30 ms. The rendered offsets start at zero. The structured records in `trace.attempts()` retain the timestamps you supplied.
+## Install in an application
+
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. The library has no package dependencies and requires no capabilities.
+
+Run these commands from the directory containing your application's `package.blood`. The first fetch needs network access.
+
+```sh
+blood pkg add https://github.com/mstuart/blood-http-trace.git --name=httptrace --rev=cc11dfadc16dea9669bf9469cdf3cad02c3fea85
+blood check --frozen
+```
+
+Commit `package.blood` and `package.lock` together. To run the example, save [`timeline_tests.blood`](examples/timeline_tests.blood) in your application's source directory, match the namespace to your package name, and run `blood test --engine native --frozen`.
 
 ## Record retries and redirects
 
-Use one trace for each logical operation. Call `start` immediately before each exchange. Record HTTP status codes with `response`, including error responses such as 503. For transport failures, pass a category such as `.Timeout` to `failure`.
+Use one trace per operation. Call `start` before each attempt and record the outcome your client observed.
 
-The last argument to `response` and `failure` defaults to `.Done`. Pass `.Retry` if the caller will make another attempt. For a 301, 302, 303, 307, or 308 response, pass `.Redirect` if your application will follow the redirect. Record the actual method at the next start.
-
-Your client controls retry policy, delays, and redirect destinations. The trace only records events you report. Use one trace per concurrent operation, and instrument individual attempts if your client handles follow-ups internally.
-
-| Measurement | What it includes |
+| Outcome | How to record it |
 | --- | --- |
-| `elapsed_ms()` | First start through the most recent accepted event |
-| `active_ms()` | Time spent in attempts, including the observed portion of an active attempt |
-| `wait_ms()` | Gaps between completions and subsequent starts |
-| `retries()` and `redirects()` | Follow-up attempts that have started |
-| `attempts()` | Completed attempts in chronological order |
+| A complete HTTP response, including 404 or 503 | Call `response(status, at_ms)`. |
+| A transport failure | Call `failure(kind, at_ms)` with a category such as `.Timeout`. |
+| [A retry](examples/retry_tests.blood) | Pass `.Retry` as the last argument to `response` or `failure`, then call `start` again. |
+| [A redirect you follow](examples/redirect_tests.blood) | Pass `.Redirect` to `response` for 301, 302, 303, 307, or 308. Record the actual next method. |
 
-Compare the [retry delay](examples/retry_tests.blood), [redirect](examples/redirect_tests.blood), and [HTTP client](examples/client_tests.blood) examples.
+`wait_ms()` sums gaps between attempts. `active_ms()` counts time inside them. Both use the latest event you supplied. If your client buffers the response, [omit the first-byte event](examples/client_tests.blood) unless you can observe it.
 
 ## Bound the timeline
 
-`Trace.new()` accepts 32 attempts by default. Choose a limit from 1 through 1,024 with `Trace.new(max_attempts)`. An active attempt already occupies a slot. When `remaining()` returns zero, finish that attempt with `.Done`. Requesting another attempt returns `Error.AttemptLimit` and leaves the current attempt open.
+`Trace.new()` allows 32 attempts. Choose a limit from 1 through 1,024. When `remaining()` reaches zero, finish the active attempt with `.Done`. [A rejected retry](examples/budget_tests.blood) leaves that attempt open. [Other errors](docs/pages/api.md#error) also leave the trace unchanged.
 
-Timestamps may repeat. Moving backward returns `Error.TimeReversed`. Failed calls leave the trace unchanged, so you can correct the event and submit it again.
+Your client controls retries, redirects, and timeouts. The trace can only measure attempts you report. It records methods, times, statuses, and failure categories. URLs, headers, bodies, and exception messages stay outside the trace.
+
+## Run all examples
+
+From the repository root, run the [example project](examples/) with its [pinned dependencies](examples/package.blood). The first run needs GitHub access.
+
+```sh
+cd examples
+blood pkg lock
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Expect `passed=5` and `failed=0`. To test local changes, return to the repository root and run `bash scripts/check-examples.sh`.
 
 ## Verify the package
 
-From the library root, run the tests and the consumer examples.
+Run the tests from the root of this repository.
 
 ```sh
 blood check --frozen --offline
-blood lint --frozen
 blood test --engine native --frozen --offline
 bash scripts/check-examples.sh
 ```
 
-The script tests the timeline in an isolated application, then adds Blood's official `http` package for the client stub. The first fetch needs access to the package repository. The stub handles the example request in memory.
+The script runs the first test without capabilities, then fetches Blood's official `http` package for the integration example. Allow Git access to the official repository. The tests use local fixtures.
 
 ## Build the documentation
 
-Use Node.js 24, npm, and Info-ZIP's `zip` command. From the library root, run the following commands and open [the local site](http://127.0.0.1:4187).
+Use Node.js 24, npm, and Info-ZIP's `zip` command. If Chromium is already installed, set `CHROMIUM_PATH` to its executable and skip the browser installation.
 
 ```sh
 cd docs
@@ -109,4 +101,8 @@ npm test
 npm start
 ```
 
-[MIT license](LICENSE)
+`npm run check` runs Ultracite. `npm test` builds the site and runs the browser tests. By default, `npm start` serves `http://127.0.0.1:4187`.
+
+## License
+
+[MIT](LICENSE)

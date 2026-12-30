@@ -1,0 +1,13 @@
+namespace examples
+
+test "close the last attempt after a rejected retry" {
+    let trace = httptrace.Trace.new(1)?
+    trace.start(.Get, 20)?
+    assert trace.remaining() == 0
+    let result = try trace.response(503, 80, .Retry)
+    assert result is .Err(.AttemptLimit)
+    assert trace.attempts().is_empty()
+    trace.response(503, 80)?
+    assert trace.finished()
+    assert trace.elapsed_ms() == 60
+}

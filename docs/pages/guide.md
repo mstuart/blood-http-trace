@@ -1,8 +1,6 @@
 # Tracing guide
 
-Measure response times, retry gaps, redirects and failures without recording payloads.
-
-Run `bash scripts/check-examples.sh` in the library root to try each example in a separate consumer package. Start with the [installation instructions](start.md).
+Use [a single request](start.md#measure-one-request) as the baseline for a retry or redirect. Read one monotonic clock at each event. Equal timestamps are valid, so two events can share a millisecond.
 
 ## Record retries and redirects
 
@@ -20,7 +18,7 @@ Your client controls retry policy, delays, and redirect destinations. The trace 
 | `retries()` and `redirects()` | Follow-up attempts that have started                                        |
 | `attempts()`                  | Completed attempts in chronological order                                   |
 
-Compare the retry delay, redirect, and HTTP client examples.
+At every event, `active_ms() + wait_ms()` equals `elapsed_ms()`. These values stay fixed between events. Before you start a follow-up, its delay and counter are still absent from the totals.
 
 ## Bound the timeline
 
@@ -28,9 +26,27 @@ Compare the retry delay, redirect, and HTTP client examples.
 
 Timestamps may repeat. Moving backward returns `Error.TimeReversed`. Failed calls leave the trace unchanged, so you can correct the event and submit it again.
 
+If a retry would exceed the budget, record the same response again with the default `.Done`. This closes the trace without issuing another request.
+
+```blood
+namespace examples
+
+test "close the last attempt after a rejected retry" {
+    let trace = httptrace.Trace.new(1)?
+    trace.start(.Get, 20)?
+    assert trace.remaining() == 0
+    let result = try trace.response(503, 80, .Retry)
+    assert result is .Err(.AttemptLimit)
+    assert trace.attempts().is_empty()
+    trace.response(503, 80)?
+    assert trace.finished()
+    assert trace.elapsed_ms() == 60
+}
+```
+
 ## Separate retry delay from request time
 
-Record the failed attempt first. The time until the next start counts as waiting, separate from request work.
+In this example, the first request times out after 80 ms. The caller waits 100 ms and tries again. The second request takes 20 ms. Half of the 200 ms total comes from the gap between requests.
 
 ```blood
 namespace examples
@@ -51,7 +67,7 @@ test "separate retry delay from request time" {
 
 ## Record a redirect from POST to GET
 
-Record each redirect explicitly. Your client still controls origin checks, credentials and the destination.
+A 303 leads the client to fetch another resource with GET. The 3 ms between receiving the redirect and sending the next request belongs to the second attempt as `wait_ms`. Your client decides which destinations and credentials to allow.
 
 ```blood
 namespace examples
@@ -72,7 +88,7 @@ test "record a redirect from POST to GET" {
 
 ## Trace a buffered HTTP call without recording its contents
 
-Use a stub to exercise the same measurement boundary as a real request. Pass the clock readings from your application.
+This test uses the official HTTP client stub and fixed timestamps. The client returns a buffered response, so the trace omits `first_byte`. The summary includes the status and excludes the path, authorization token, and body.
 
 ```blood
 namespace examples
@@ -96,4 +112,4 @@ test "trace a buffered HTTP call without recording its contents" {
 }
 ```
 
-See the [API reference](api.md) for the complete list of declarations.
+In an application, handle a failed `execute` call before propagating it. Record the [failure category](api.md#failure) and current timestamp so the attempt closes. If the client retries internally, place the trace around each actual attempt when you need individual timings. Otherwise, the trace can only measure the entire call.

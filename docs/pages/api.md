@@ -1,10 +1,19 @@
 # API reference
 
-Use the `httptrace` namespace with Blood 0.0.27. The [guide](guide.md) shows how to combine these calls. The signatures below show public members only.
+Use the `httptrace` namespace with Blood 0.0.27. The [guide](guide.md) shows how to combine these calls. Each method reads or updates the trace you supply. No clock or HTTP client is required.
 
 ## Limits
 
 Each trace allows 1–1,024 attempts and defaults to 32. Timestamps are monotonic milliseconds. Record at most one first byte per attempt. A redirect continuation requires status 301, 302, 303, 307 or 308.
+
+## Event order
+
+1. Call `start` to open an attempt. This immediately uses one slot.
+2. Optionally call `first_byte`. Only report an observation the transport exposes.
+3. Call `response` or `failure`. Use `.Done` to finish, `.Retry` to plan a retry, or `.Redirect` for a redirect you intend to follow.
+4. For a continuation, call `start` again. The next start adds the gap to `wait_ms()` and increments the corresponding counter.
+
+All timestamps are unsigned milliseconds from one monotonic clock. They can repeat. The first start defines the zero point for elapsed time. An empty trace reports zero for all durations.
 
 ## Functions and methods
 
@@ -37,7 +46,7 @@ pub fn Trace.active_ms(t: Trace) -> u64
 Borrow all completed attempts in chronological order.
 
 ```text
-pub fn Trace.attempts(t: Trace) -> [Attempt] from
+pub fn Trace.attempts(t: Trace) -> [Attempt] from { t }
 ```
 
 ### Trace.elapsed_ms
@@ -98,7 +107,7 @@ pub fn Trace.remaining(t: Trace) -> u64
 
 ### Trace.render
 
-Produce a summary and one line per started attempt. Only relative milliseconds, counts, HTTP status codes, and fixed labels appear.
+Produce a summary and one line per started attempt. The heading starts with `ready`, `active`, `waiting`, or `finished`. Active attempts appear as `pending` and show time through the latest event. The text uses relative times and fixed labels. It omits `ttfb` when no first byte was recorded.
 
 ```text
 pub fn Trace.render(t: Trace) -> str
@@ -106,7 +115,7 @@ pub fn Trace.render(t: Trace) -> str
 
 ### Trace.response
 
-Record a completed response with its final HTTP status. To continue, supply Retry or Redirect and start the next attempt separately.
+Record a completed response with its final HTTP status. Use 101 or 200 through 599. To continue, supply `.Retry` or `.Redirect` and start the next attempt separately.
 
 ```text
 pub fn Trace.response(mut t: Trace, status: u16, at_ms: u64, next: Next = .Done) fails { Error }
@@ -171,6 +180,18 @@ pub enum Error {
     InvalidRedirect
 }
 ```
+
+| Error                | How to proceed                                                                            |
+| -------------------- | ----------------------------------------------------------------------------------------- |
+| `InvalidLimit`       | Choose 1 through 1,024 attempts.                                                          |
+| `AttemptLimit`       | Close the active attempt with `.Done`.                                                    |
+| `AlreadyActive`      | Complete the open attempt before starting another.                                        |
+| `NotActive`          | Call `start` before reporting a first byte or an outcome.                                 |
+| `Finished`           | Create a new trace for a new operation.                                                   |
+| `TimeReversed`       | Use a timestamp at least as large as the previous event.                                  |
+| `DuplicateFirstByte` | Keep the original observation and report the outcome.                                     |
+| `InvalidStatus`      | Record the final status, allowing 101 for a protocol switch.                              |
+| `InvalidRedirect`    | Reserve `.Redirect` for supported redirect responses. A failure can only finish or retry. |
 
 ### Failure
 

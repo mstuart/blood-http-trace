@@ -1,0 +1,14 @@
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "httptrace", source: .Git { url: "https://github.com/mstuart/blood-http-trace.git", rev: "cc11dfadc16dea9669bf9469cdf3cad02c3fea85" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
