@@ -1,0 +1,229 @@
+namespace httptrace
+
+test "a fresh trace is empty with no elapsed time" {
+    let trace = Trace.new()?
+    assert trace.remaining() == 32
+    assert trace.attempts().is_empty()
+    assert !trace.finished()
+    assert trace.active_ms() == 0
+    assert trace.elapsed_ms() == 0
+    assert trace.wait_ms() == 0
+    assert trace.retries() == 0
+    assert trace.redirects() == 0
+}
+
+test "record first byte independently of completion" {
+    let trace = Trace.new(2)?
+    trace.start(.Get, 40)?
+    assert trace.remaining() == 1
+    assert trace.elapsed_ms() == 0
+    trace.first_byte(53)?
+    assert trace.elapsed_ms() == 13
+    assert trace.active_ms() == 13
+    assert trace.attempts().is_empty()
+    trace.response(204, 58)?
+    assert trace.finished()
+    assert trace.remaining() == 1
+    assert trace.elapsed_ms() == 18
+    assert trace.attempts().len() == 1
+    let a = trace.attempts()[0]
+    assert a.method == .Get
+    assert a.start_ms == 40 && a.end_ms == 58
+    assert a.first_byte_ms == .Some(53)
+    assert a.duration_ms() == 18
+    assert a.ttfb_ms() == .Some(13)
+    assert a.outcome == .Response(204)
+    assert a.next == .Done
+    assert a.wait_ms == 0
+}
+
+test "redirect and retry counters advance only at the next start" {
+    let t = Trace.new(3)?
+    t.start(.Post, 100)?
+    t.response(303, 150, .Redirect)?
+    assert !t.finished()
+    assert t.redirects() == 0
+    assert t.remaining() == 2
+    t.start(.Get, 160)?
+    assert t.redirects() == 1
+    assert t.wait_ms() == 10
+    assert t.elapsed_ms() == 60
+    t.failure(.Timeout, 200, .Retry)?
+    assert t.retries() == 0
+    t.start(.Get, 300)?
+    assert t.retries() == 1
+    assert t.remaining() == 0
+    t.first_byte(302)?
+    assert t.active_ms() == 92
+    t.response(200, 310)?
+    assert t.finished()
+    assert t.elapsed_ms() == 210
+    assert t.active_ms() == 100
+    assert t.wait_ms() == 110
+    let items = t.attempts()
+    assert items.len() == 3
+    assert items[0].next == .Redirect
+    assert items[1].next == .Retry
+    assert items[1].outcome == .Failure(.Timeout)
+    assert items[1].wait_ms == 10
+    assert items[2].wait_ms == 100
+    assert items[2].outcome == .Response(200)
+}
+
+test "an HTTP error and a transport failure keep distinct outcomes" {
+    let t = Trace.new()?
+    t.start(.Put, 0)?
+    t.response(503, 20, .Retry)?
+    t.start(.Put, 25)?
+    t.first_byte(28)?
+    t.failure(.Body, 29)?
+    assert t.attempts()[0].outcome == .Response(503)
+    assert t.attempts()[0].ttfb_ms().is_none()
+    assert t.attempts()[1].outcome == .Failure(.Body)
+    assert t.attempts()[1].ttfb_ms() == .Some(3)
+    assert t.finished()
+}
+
+test "equal timestamps are valid including zero elapsed first byte" {
+    let t = Trace.new()?
+    t.start(.Head, 0)?
+    t.first_byte(0)?
+    t.response(307, 0, .Redirect)?
+    t.start(.Head, 0)?
+    t.response(404, 0)?
+    assert t.attempts()[0].ttfb_ms() == .Some(0)
+    assert t.attempts()[1].ttfb_ms().is_none()
+    assert t.active_ms() == 0
+    assert t.wait_ms() == 0
+    assert t.elapsed_ms() == 0
+}
+
+test "the full u64 time span is safe for active and idle intervals" {
+    let t = Trace.new()?
+    t.start(.Get, 0)?
+    t.response(302, 0, .Redirect)?
+    t.start(.Get, std.u64.MAX)?
+    t.failure(.Cancelled, std.u64.MAX)?
+    assert t.elapsed_ms() == std.u64.MAX
+    assert t.wait_ms() == std.u64.MAX
+    assert t.active_ms() == 0
+    let long = Trace.new()?
+    long.start(.Other, 0)?
+    long.first_byte(std.u64.MAX)?
+    long.response(200, std.u64.MAX)?
+    assert long.attempts()[0].ttfb_ms() == .Some(std.u64.MAX)
+    assert long.active_ms() == std.u64.MAX
+}
+
+test "invalid event order never closes or changes a pending attempt" {
+    let t = Trace.new()?
+    assert (try t.response(200, 10)) is .Err(.NotActive)
+    assert (try t.failure(.Timeout, 10)) is .Err(.NotActive)
+    assert (try t.first_byte(10)) is .Err(.NotActive)
+    t.start(.Get, 1)?
+    let saved = t.render()
+    assert (try t.start(.Post, 2)) is .Err(.AlreadyActive)
+    assert t.render() == saved
+    t.first_byte(3)?
+    assert (try t.first_byte(5)) is .Err(.DuplicateFirstByte)
+    t.response(503, 4, .Retry)?
+    assert (try t.first_byte(5)) is .Err(.NotActive)
+    assert (try t.failure(.Dns, 6)) is .Err(.NotActive)
+    assert (try t.response(200, 6)) is .Err(.NotActive)
+    t.start(.Get, 5)?
+    t.response(200, 8)?
+    assert t.attempts().len() == 2
+}
+
+test "no event is accepted after terminal completion" {
+    let t = Trace.new()?
+    t.start(.Connect, 10)?
+    t.failure(.Tls, 11)?
+    let saved = t.render()
+    assert (try t.start(.Get, 12)) is .Err(.Finished)
+    assert (try t.response(200, 12)) is .Err(.Finished)
+    assert (try t.first_byte(12)) is .Err(.Finished)
+    assert (try t.failure(.Body, 12)) is .Err(.Finished)
+    assert t.render() == saved
+}
+
+test "time cannot reverse within or between attempts" {
+    let t = Trace.new()?
+    t.start(.Head, 500)?
+    assert (try t.first_byte(499)) is .Err(.TimeReversed)
+    assert (try t.failure(.Dns, 0)) is .Err(.TimeReversed)
+    t.first_byte(510)?
+    assert (try t.response(200, 509)) is .Err(.TimeReversed)
+    assert t.elapsed_ms() == 10
+    t.response(308, 512, .Redirect)?
+    assert (try t.start(.Get, 511)) is .Err(.TimeReversed)
+    assert t.redirects() == 0
+    t.start(.Head, 512)?
+    t.response(204, 513)?
+    assert t.active_ms() == 13
+}
+
+test "only final responses and switching protocols finish a request" {
+    let t = Trace.new()?
+    t.start(.Get, 0)?
+    for code in [0u16, 99, 100, 102, 103, 199, 600, 65535] {
+        assert (try t.response(code, 100)) is .Err(.InvalidStatus)
+    }
+    assert t.active_ms() == 0
+    t.response(101, 10)?
+    assert t.attempts()[0].outcome == .Response(101)
+    for code in [200u16, 299, 304, 500, 599] {
+        let s = Trace.new()?
+        s.start(.Get, 1)?
+        s.response(code, 2)?
+        assert s.finished()
+    }
+}
+
+test "redirect continuation requires a supported redirect status" {
+    let t = Trace.new()?
+    t.start(.Get, 0)?
+    for code in [200u16, 300, 304, 305, 306, 399, 404, 503] {
+        assert (try t.response(code, 100, .Redirect)) is .Err(.InvalidRedirect)
+    }
+    assert (try t.failure(.Transport, 100, .Redirect)) is .Err(.InvalidRedirect)
+    for code in [301u16, 302, 303, 307, 308] {
+        t.response(code, 1, .Redirect)?
+        t.start(.Get, 1)?
+    }
+    t.response(302, 1)?
+    assert t.redirects() == 5
+    assert t.finished()
+}
+
+test "capacity errors preserve the option to end the final attempt" {
+    assert (try Trace.new(0)) is .Err(.InvalidLimit)
+    assert (try Trace.new(MAX_ATTEMPTS + 1)) is .Err(.InvalidLimit)
+    assert (try Trace.new(std.u64.MAX)) is .Err(.InvalidLimit)
+    let t = Trace.new(1)?
+    t.start(.Get, 1)?
+    let saved = t.render()
+    assert (try t.response(302, 2, .Redirect)) is .Err(.AttemptLimit)
+    assert (try t.response(503, 2, .Retry)) is .Err(.AttemptLimit)
+    assert (try t.failure(.Connect, 2, .Retry)) is .Err(.AttemptLimit)
+    assert t.render() == saved
+    t.failure(.Connect, 2)?
+    assert t.finished()
+    assert t.attempts().len() == 1
+}
+
+test "the last slot at maximum capacity is usable without evicting history" {
+    let t = Trace.new(MAX_ATTEMPTS)?
+    for i in 0..MAX_ATTEMPTS {
+        t.start(.Get, i * 3)?
+        if t.remaining() == 0 { t.response(200, i * 3 + 1)? }
+        else { t.response(503, i * 3 + 1, .Retry)? }
+    }
+    assert t.attempts().len() == MAX_ATTEMPTS
+    assert t.attempts()[0].start_ms == 0
+    assert t.attempts()[MAX_ATTEMPTS - 1].outcome == .Response(200)
+    assert t.retries() == MAX_ATTEMPTS - 1
+    assert t.wait_ms() == (MAX_ATTEMPTS - 1) * 2
+    assert t.active_ms() == MAX_ATTEMPTS
+    assert t.render().lines().len() == MAX_ATTEMPTS + 1
+}

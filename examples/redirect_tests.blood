@@ -1,0 +1,14 @@
+namespace examples
+
+test "record a redirect from POST to GET" {
+    let trace = httptrace.Trace.new()?
+    trace.start(.Post, 50)?
+    trace.response(303, 65, .Redirect)?
+    trace.start(.Get, 68)?
+    trace.response(200, 105)?
+
+    assert trace.redirects() == 1
+    assert trace.attempts()[1].method == .Get
+    assert trace.attempts()[1].wait_ms == 3
+    assert trace.attempts()[1].duration_ms() == 37
+}

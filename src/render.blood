@@ -1,0 +1,73 @@
+namespace httptrace
+
+priv fn method_name(method: Method) -> str {
+    match method {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Other => "OTHER",
+    }
+}
+
+priv fn failure_name(kind: Failure) -> str {
+    match kind {
+        .Timeout => "timeout",
+        .Cancelled => "cancelled",
+        .Dns => "dns",
+        .Connect => "connect",
+        .Tls => "tls",
+        .Transport => "transport",
+        .Body => "body",
+        .Other => "other",
+    }
+}
+
+priv fn state(t: Trace) -> str {
+    if t.pending.is_some() { return "active" }
+    if t.entries.is_empty() { return "ready" }
+    if t.finished() { return "finished" }
+    "waiting"
+}
+
+priv fn append_start(
+    mut out: str, index: u64, offset: u64, method: Method,
+    duration: u64, wait: u64, ttfb: Option<u64>,
+) {
+    out.push("\n#$index +${offset}ms ${method_name(method)}")
+    out.push(" duration=${duration}ms wait=${wait}ms")
+    if ttfb is .Some(ms) { out.push(" ttfb=${ms}ms") }
+}
+
+/// Produce a summary and one line per started attempt. Only relative
+/// milliseconds, counts, HTTP status codes, and fixed labels appear.
+pub fn Trace.render(t: Trace) -> str {
+    let count = t.limit - t.remaining()
+    let out = "${state(t)} attempts=$count retries=${t.retries()} redirects=${t.redirects()}"
+    out.push(" elapsed=${t.elapsed_ms()}ms active=${t.active_ms()}ms wait=${t.wait_ms()}ms")
+    for i in 0..t.entries.len() {
+        let a = t.entries[i]
+        append_start(mut out, i + 1, a.start_ms - t.origin, a.method, a.duration_ms(), a.wait_ms, a.ttfb_ms())
+        match a.outcome {
+            .Response(status) => out.push(" status=$status"),
+            .Failure(kind) => out.push(" failure=${failure_name(kind)}"),
+        }
+        match a.next {
+            .Done => (),
+            .Retry => out.push(" -> retry"),
+            .Redirect => out.push(" -> redirect"),
+        }
+    }
+    if t.pending is .Some(p) {
+        let observed = t.latest - p.start_ms
+        let first: Option<u64> = if p.first_byte_ms.is_some() { .Some(observed) } else { .None }
+        append_start(mut out, count, p.start_ms - t.origin, p.method, observed, p.wait_ms, first)
+        out.push(" pending")
+    }
+    out
+}

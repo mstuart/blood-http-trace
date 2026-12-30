@@ -1,0 +1,14 @@
+namespace examples
+
+test "separate retry delay from request time" {
+    let trace = httptrace.Trace.new(2)?
+    trace.start(.Get, 0)?
+    trace.failure(.Timeout, 80, .Retry)?
+    trace.start(.Get, 180)?
+    trace.response(200, 200)?
+
+    assert trace.retries() == 1
+    assert trace.wait_ms() == 100
+    assert trace.active_ms() == 100
+    assert trace.elapsed_ms() == 200
+}

@@ -1,0 +1,62 @@
+namespace httptrace
+
+test "a rendered timeline reports offsets and excludes absolute timestamps" {
+    let t = Trace.new()?
+    t.start(.Get, 1000)?
+    t.first_byte(1012)?
+    t.response(200, 1030)?
+    let expected = "finished attempts=1 retries=0 redirects=0 elapsed=30ms active=30ms wait=0ms\n#1 +0ms GET duration=30ms wait=0ms ttfb=12ms status=200"
+    assert t.render() == expected
+    assert t.render() == t.render()
+}
+
+test "rendering distinguishes active waiting and finished attempts" {
+    let t = Trace.new()?
+    assert t.render().starts_with("ready attempts=0 ")
+    t.start(.Post, 90000)?
+    assert t.render().ends_with("#1 +0ms POST duration=0ms wait=0ms pending")
+    t.response(303, 90015, .Redirect)?
+    assert t.render().starts_with("waiting attempts=1 ")
+    assert t.render().ends_with("status=303 -> redirect")
+    t.start(.Get, 90019)?
+    t.first_byte(90023)?
+    assert t.render().starts_with("active attempts=2 ")
+    assert t.render().ends_with("#2 +19ms GET duration=4ms wait=4ms ttfb=4ms pending")
+    t.failure(.Body, 90033, .Retry)?
+    t.start(.Get, 90100)?
+    t.response(204, 90107)?
+    let output = t.render()
+    assert output.starts_with("finished attempts=3 retries=1 redirects=1 elapsed=107ms active=36ms wait=71ms")
+    assert output.contains("failure=body -> retry")
+    assert output.ends_with("#3 +100ms GET duration=7ms wait=67ms status=204")
+    assert !output.contains("90000")
+}
+
+test "every method and failure renders as fixed ASCII metadata" {
+    let methods = [Method.Get, .Head, .Post, .Put, .Patch, .Delete, .Options, .Connect, .Trace, .Other]
+    let failures = [Failure.Timeout, .Cancelled, .Dns, .Connect, .Tls, .Transport, .Body, .Other]
+    for method in methods {
+        for failure in failures {
+            let t = Trace.new()?
+            t.start(method, 9000000)?
+            t.failure(failure, 9000001)?
+            let text = t.render()
+            assert text.contains("failure=")
+            assert text.lines().len() == 2
+            assert !text.contains("9000000")
+            let raw: [u8] = text
+            for b in raw { assert b == '\n' || (b >= 32 && b < 127) }
+        }
+    }
+}
+
+test "manual attempt duration helpers tolerate inconsistent timestamps" {
+    let a = Attempt {
+        method: .Other, start_ms: 4, first_byte_ms: .Some(3),
+        end_ms: 2, outcome: .Failure(.Other), next: .Done, wait_ms: 0,
+    }
+    assert a.duration_ms() == 0
+    assert a.ttfb_ms().is_none()
+    a.first_byte_ms = .Some(8)
+    assert a.ttfb_ms().is_none()
+}

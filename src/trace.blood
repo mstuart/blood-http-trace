@@ -1,0 +1,190 @@
+namespace httptrace
+
+/// Hard ceiling on completed and in-progress attempts in one trace.
+pub const MAX_ATTEMPTS: u64 = 1024
+
+/// Use Other for an extension method. The trace never receives a raw token.
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Head, Post, Put, Patch, Delete, Options, Connect, Trace, Other }
+
+/// Classify errors at the call site. No exception messages are retained.
+@derive(Copy, Eq, Show)
+pub enum Failure { Timeout, Cancelled, Dns, Connect, Tls, Transport, Body, Other }
+
+/// The caller decides what happens after an attempt.
+@derive(Copy, Eq, Show)
+pub enum Next { Done, Retry, Redirect }
+
+/// HTTP errors such as 404 and 503 are responses. A failure records a
+/// transport or processing error in place of a completed HTTP response.
+@derive(Copy, Eq, Show)
+pub enum Outcome { Response(u16), Failure(Failure) }
+
+/// All errors leave the previous trace state intact.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidLimit
+    AttemptLimit
+    AlreadyActive
+    NotActive
+    Finished
+    TimeReversed
+    DuplicateFirstByte
+    InvalidStatus
+    InvalidRedirect
+}
+
+/// One completed exchange. Timestamps are monotonic milliseconds in the
+/// caller's clock domain. wait_ms is the gap immediately before this attempt.
+@derive(Copy, Eq, Show)
+pub struct Attempt {
+    pub method: Method
+    pub start_ms: u64
+    pub first_byte_ms: Option<u64>
+    pub end_ms: u64
+    pub outcome: Outcome
+    pub next: Next
+    pub wait_ms: u64
+}
+
+/// Time from starting the attempt through response or failure.
+pub fn Attempt.duration_ms(a: Attempt) -> u64 {
+    if a.end_ms < a.start_ms { return 0 }
+    a.end_ms - a.start_ms
+}
+
+/// Time to the first response byte, if observed during this attempt.
+pub fn Attempt.ttfb_ms(a: Attempt) -> Option<u64> {
+    let .Some(at) = a.first_byte_ms else { return .None }
+    if at < a.start_ms || at > a.end_ms { return .None }
+    .Some(at - a.start_ms)
+}
+
+@derive(Copy)
+priv struct Pending {
+    priv method: Method
+    priv start_ms: u64
+    priv wait_ms: u64
+    priv first_byte_ms: Option<u64> = .None
+}
+
+/// A sequence of nonoverlapping attempts for one logical HTTP operation.
+/// Only caller-provided timing, enums, and numeric status codes enter the trace.
+pub struct Trace {
+    priv limit: u64
+    priv entries: Vec<Attempt> = []
+    priv pending: Option<Pending> = .None
+    priv origin: u64 = 0
+    priv latest: u64 = 0
+    priv waiting: u64 = 0
+    priv retry_count: u64 = 0
+    priv redirect_count: u64 = 0
+}
+
+/// Allocate a trace with room for 1 through MAX_ATTEMPTS exchanges.
+pub fn Trace.new(max_attempts: u64 = 32) -> Trace fails { Error } {
+    if max_attempts == 0 || max_attempts > MAX_ATTEMPTS { fail .InvalidLimit }
+    Trace { limit: max_attempts }
+}
+
+/// Borrow all completed attempts in chronological order.
+pub fn Trace.attempts(t: Trace) -> [Attempt] from { t } { t.entries.view_of() }
+
+/// Count unused slots. An active attempt already occupies one.
+pub fn Trace.remaining(t: Trace) -> u64 {
+    t.limit - t.entries.len() - (if t.pending.is_some() { 1u64 } else { 0u64 })
+}
+
+/// True after a terminal response or failure.
+pub fn Trace.finished(t: Trace) -> bool {
+    !t.entries.is_empty() && t.entries[t.entries.len() - 1].next == .Done
+}
+
+/// Elapsed time through the most recent accepted event. Never reads a clock.
+pub fn Trace.elapsed_ms(t: Trace) -> u64 { t.latest - t.origin }
+
+/// Sum of gaps from one completion to the next start.
+pub fn Trace.wait_ms(t: Trace) -> u64 { t.waiting }
+
+/// Time spent in attempts through the most recent accepted event.
+pub fn Trace.active_ms(t: Trace) -> u64 { t.elapsed_ms() - t.waiting }
+
+/// Number of retries that have started.
+pub fn Trace.retries(t: Trace) -> u64 { t.retry_count }
+
+/// Number of redirect follow-ups that have started.
+pub fn Trace.redirects(t: Trace) -> u64 { t.redirect_count }
+
+/// Begin the first attempt, a retry, or a redirect follow-up.
+pub fn Trace.start(mut t: Trace, method: Method, at_ms: u64) fails { Error } {
+    if t.finished() { fail .Finished }
+    if t.pending.is_some() { fail .AlreadyActive }
+    if at_ms < t.latest { fail .TimeReversed }
+    let gap = 0u64
+    if t.entries.is_empty() {
+        t.origin = at_ms
+    } else {
+        gap = at_ms - t.latest
+        // The gaps are disjoint subintervals of [origin, at_ms].
+        t.waiting += gap
+        match t.entries[t.entries.len() - 1].next {
+            .Retry => t.retry_count += 1,
+            .Redirect => t.redirect_count += 1,
+            .Done => (),
+        }
+    }
+    t.latest = at_ms
+    t.pending = .Some(Pending { method, start_ms: at_ms, wait_ms: gap })
+}
+
+priv fn current(t: Trace, at_ms: u64) -> Pending fails { Error } {
+    if t.finished() { fail .Finished }
+    let .Some(p) = t.pending else { fail .NotActive }
+    if at_ms < t.latest { fail .TimeReversed }
+    p
+}
+
+/// Optionally mark when the first response byte arrived. A buffered client
+/// without this signal can omit the event.
+pub fn Trace.first_byte(mut t: Trace, at_ms: u64) fails { Error } {
+    let p = current(t, at_ms)?
+    if p.first_byte_ms.is_some() { fail .DuplicateFirstByte }
+    p.first_byte_ms = .Some(at_ms)
+    t.pending = .Some(p)
+    t.latest = at_ms
+}
+
+priv fn redirect_status(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+priv fn complete(mut t: Trace, outcome: Outcome, at_ms: u64, next: Next) fails { Error } {
+    let p = current(t, at_ms)?
+    match outcome {
+        .Response(status) => {
+            if status != 101 && (status < 200 || status > 599) { fail .InvalidStatus }
+            if next == .Redirect && !redirect_status(status) { fail .InvalidRedirect }
+        },
+        .Failure(_) => {
+            if next == .Redirect { fail .InvalidRedirect }
+        },
+    }
+    if next != .Done && t.remaining() == 0 { fail .AttemptLimit }
+    t.entries.push(Attempt {
+        method: p.method, start_ms: p.start_ms, first_byte_ms: p.first_byte_ms,
+        end_ms: at_ms, outcome, next, wait_ms: p.wait_ms,
+    })
+    t.pending = .None
+    t.latest = at_ms
+}
+
+/// Record a completed response with its final HTTP status. To continue,
+/// supply Retry or Redirect and start the next attempt separately.
+pub fn Trace.response(mut t: Trace, status: u16, at_ms: u64, next: Next = .Done) fails { Error } {
+    complete(mut t, .Response(status), at_ms, next)?
+}
+
+/// Record a failure. Retry is valid when another attempt fits the budget.
+pub fn Trace.failure(mut t: Trace, kind: Failure, at_ms: u64, next: Next = .Done) fails { Error } {
+    complete(mut t, .Failure(kind), at_ms, next)?
+}

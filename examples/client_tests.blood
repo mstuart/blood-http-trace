@@ -1,0 +1,19 @@
+namespace examples
+
+test "trace a buffered HTTP call without recording its contents" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/orders" }, 200u16, "private data")
+        let request = http.ClientRequest.get("https://api.test/orders")
+            .with_header("Authorization", "Bearer test-token")?
+        let trace = httptrace.Trace.new()?
+        trace.start(.Get, 100)?
+        let response = http.Client.execute(request)?
+        trace.response(response.status, 132)?
+
+        let summary = trace.render()
+        assert summary.contains("status=200")
+        assert !summary.contains("orders")
+        assert !summary.contains("test-token")
+        assert !summary.contains("private data")
+    }
+}

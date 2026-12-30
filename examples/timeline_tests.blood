@@ -1,0 +1,13 @@
+namespace examples
+
+test "measure a completed request" {
+    let trace = httptrace.Trace.new()?
+    trace.start(.Get, 1000)?
+    trace.first_byte(1012)?
+    trace.response(200, 1030)?
+
+    assert trace.finished()
+    assert trace.elapsed_ms() == 30
+    assert trace.attempts()[0].ttfb_ms() == .Some(12)
+    assert trace.render().contains("status=200")
+}
