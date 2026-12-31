@@ -227,3 +227,48 @@ test "the last slot at maximum capacity is usable without evicting history" {
     assert t.active_ms() == MAX_ATTEMPTS
     assert t.render().lines().len() == MAX_ATTEMPTS + 1
 }
+
+test "progress advances the active clock without moving first byte or closing the attempt" {
+    let t = Trace.new()?
+    assert t.phase() == .Ready && t.started() == 0
+    assert (try t.progress(20)) is .Err(.NotActive)
+    t.start(.Get, 100)?
+    assert t.phase() == .Active && t.started() == 1
+    t.progress(104)?
+    assert !t.render().contains("ttfb=")
+    assert (try t.first_byte(103)) is .Err(.TimeReversed)
+    t.first_byte(105)?
+    t.progress(118)?
+    assert t.pending_ms() == .Some(18)
+    assert t.render().ends_with("duration=18ms wait=0ms ttfb=5ms pending")
+    assert (try t.response(200, 117)) is .Err(.TimeReversed)
+    assert (try t.progress(110)) is .Err(.TimeReversed)
+    assert t.active_ms() == 18 && t.attempts().is_empty()
+    t.failure(.Body, 120)?
+    assert t.phase() == .Finished && t.pending_ms().is_none()
+    assert t.outcome() == .Some(.Failure(.Body))
+    assert t.attempts()[0].after_first_byte_ms() == .Some(15)
+    assert (try t.progress(121)) is .Err(.Finished)
+}
+
+test "separate wait attribution starts only when a follow-up begins" {
+    let t = Trace.new(3)?
+    t.start(.Post, 0)?
+    t.response(303, 2, .Redirect)?
+    assert t.phase() == .Waiting(.Redirect) && t.outcome().is_none()
+    assert t.pending_ms().is_none()
+    assert t.attempts()[0].after_first_byte_ms().is_none()
+    t.start(.Get, 9)?
+    t.response(503, 10, .Retry)?
+    assert t.phase() == .Waiting(.Retry) && t.started() == 2
+    assert t.redirect_wait_ms() == 7 && t.retry_wait_ms() == 0
+    assert (try t.start(.Get, 8)) is .Err(.TimeReversed)
+    t.start(.Get, std.u64.MAX)?
+    assert t.retry_wait_ms() == std.u64.MAX - 10
+    assert t.retry_wait_ms() + t.redirect_wait_ms() == t.wait_ms()
+    t.first_byte(std.u64.MAX)?
+    t.progress(std.u64.MAX)?
+    t.response(200, std.u64.MAX)?
+    assert t.attempts()[2].after_first_byte_ms() == .Some(0)
+    assert t.outcome() == .Some(.Response(200)) && t.started() == 3
+}

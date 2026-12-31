@@ -29,10 +29,12 @@ priv fn failure_name(kind: Failure) -> str {
 }
 
 priv fn state(t: Trace) -> str {
-    if t.pending.is_some() { return "active" }
-    if t.entries.is_empty() { return "ready" }
-    if t.finished() { return "finished" }
-    "waiting"
+    match t.phase() {
+        .Ready => "ready",
+        .Active => "active",
+        .Waiting(_) => "waiting",
+        .Finished => "finished",
+    }
 }
 
 priv fn append_start(
@@ -47,7 +49,7 @@ priv fn append_start(
 /// Produce a summary and one line per started attempt. Only relative
 /// milliseconds, counts, HTTP status codes, and fixed labels appear.
 pub fn Trace.render(t: Trace) -> str {
-    let count = t.limit - t.remaining()
+    let count = t.started()
     let out = "${state(t)} attempts=$count retries=${t.retries()} redirects=${t.redirects()}"
     out.push(" elapsed=${t.elapsed_ms()}ms active=${t.active_ms()}ms wait=${t.wait_ms()}ms")
     for i in 0..t.entries.len() {
@@ -65,7 +67,7 @@ pub fn Trace.render(t: Trace) -> str {
     }
     if t.pending is .Some(p) {
         let observed = t.latest - p.start_ms
-        let first: Option<u64> = if p.first_byte_ms.is_some() { .Some(observed) } else { .None }
+        let first: Option<u64> = if p.first_byte_ms is .Some(at) { .Some(at - p.start_ms) } else { .None }
         append_start(mut out, count, p.start_ms - t.origin, p.method, observed, p.wait_ms, first)
         out.push(" pending")
     }
