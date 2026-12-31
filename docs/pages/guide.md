@@ -113,3 +113,9 @@ test "trace a buffered HTTP call without recording its contents" {
 ```
 
 In an application, handle a failed `execute` call before propagating it. Record the [failure category](api.md#failure) and current timestamp so the attempt closes. If the client retries internally, place the trace around each actual attempt when you need individual timings. Otherwise, the trace can only measure the entire call.
+
+## Measure an in-flight download
+
+For a request starting at 100 ms, call `first_byte(105)` when the response starts, then `progress(118)` as another chunk arrives. The pending duration is now 18 ms while time to first byte remains 5 ms. If the body fails at 120 ms, the completed attempt reports 15 ms after the first byte. A buffered client can report progress without supplying a first-byte timestamp.
+
+When comparing a trace to a retry budget, use `retry_wait_ms()` for observed retry gaps. Use `redirect_wait_ms()` for redirect gaps. Neither counts a planned follow-up until it starts.

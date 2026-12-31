@@ -77,6 +77,7 @@ pub struct Trace {
     priv origin: u64 = 0
     priv latest: u64 = 0
     priv waiting: u64 = 0
+    priv retry_waiting: u64 = 0
     priv retry_count: u64 = 0
     priv redirect_count: u64 = 0
 }
@@ -128,7 +129,10 @@ pub fn Trace.start(mut t: Trace, method: Method, at_ms: u64) fails { Error } {
         // The gaps are disjoint subintervals of [origin, at_ms].
         t.waiting += gap
         match t.entries[t.entries.len() - 1].next {
-            .Retry => t.retry_count += 1,
+            .Retry => {
+                t.retry_count += 1
+                t.retry_waiting += gap
+            },
             .Redirect => t.redirect_count += 1,
             .Done => (),
         }
@@ -188,3 +192,47 @@ pub fn Trace.response(mut t: Trace, status: u16, at_ms: u64, next: Next = .Done)
 pub fn Trace.failure(mut t: Trace, kind: Failure, at_ms: u64, next: Next = .Done) fails { Error } {
     complete(mut t, .Failure(kind), at_ms, next)?
 }
+
+/// Observable lifecycle without parsing the text timeline.
+@derive(Copy, Eq, Show)
+pub enum Phase { Ready, Active, Waiting(Next), Finished }
+
+pub fn Trace.phase(t: Trace) -> Phase {
+    if t.pending.is_some() { return .Active }
+    if t.entries.is_empty() { return .Ready }
+    if t.finished() { return .Finished }
+    .Waiting(t.entries[t.entries.len() - 1].next)
+}
+
+/// Include a pending exchange but exclude planned continuations.
+pub fn Trace.started(t: Trace) -> u64 { t.limit - t.remaining() }
+
+/// A retryable response is not yet a terminal result.
+pub fn Trace.outcome(t: Trace) -> Option<Outcome> {
+    if !t.finished() { return .None }
+    .Some(t.entries[t.entries.len() - 1].outcome)
+}
+
+/// Advance elapsed and active time while a request or body is in flight.
+pub fn Trace.progress(mut t: Trace, at_ms: u64) fails { Error } {
+    let _ = current(t, at_ms)?
+    t.latest = at_ms
+}
+
+/// Time since the active attempt began, through its latest observation.
+pub fn Trace.pending_ms(t: Trace) -> Option<u64> {
+    let .Some(p) = t.pending else { return .None }
+    .Some(t.latest - p.start_ms)
+}
+
+/// Time between the first byte and completion, including processing time.
+pub fn Attempt.after_first_byte_ms(a: Attempt) -> Option<u64> {
+    let .Some(elapsed) = a.ttfb_ms() else { return .None }
+    .Some(a.duration_ms() - elapsed)
+}
+
+/// Waiting attributable to retries that actually started.
+pub fn Trace.retry_wait_ms(t: Trace) -> u64 { t.retry_waiting }
+
+/// Waiting attributable to redirect follow-ups that actually started.
+pub fn Trace.redirect_wait_ms(t: Trace) -> u64 { t.waiting - t.retry_waiting }

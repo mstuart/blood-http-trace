@@ -17,6 +17,70 @@ All timestamps are unsigned milliseconds from one monotonic clock. They can repe
 
 ## Functions and methods
 
+### Attempt.after_first_byte_ms
+
+Return elapsed milliseconds from first byte through response or failure, including processing. Missing or inconsistent first-byte times yield `.None`.
+
+```text
+pub fn Attempt.after_first_byte_ms(a: Attempt) -> Option<u64>
+```
+
+### Trace.outcome
+
+Read the terminal response or failure. While more work is planned this returns `.None`.
+
+```text
+pub fn Trace.outcome(t: Trace) -> Option<Outcome>
+```
+
+### Trace.pending_ms
+
+Return the duration of the current attempt through the latest observation. Zero means just started. Outside an active attempt the result is `.None`.
+
+```text
+pub fn Trace.pending_ms(t: Trace) -> Option<u64>
+```
+
+### Trace.phase
+
+Return `.Ready`, `.Active`, `.Waiting(.Retry)`, `.Waiting(.Redirect)` or `.Finished` without parsing a rendered trace.
+
+```text
+pub fn Trace.phase(t: Trace) -> Phase
+```
+
+### Trace.progress
+
+Advance the active clock without marking a first byte or finishing the attempt. Timestamps must be nondecreasing, including subsequent first-byte and completion events.
+
+```text
+pub fn Trace.progress(mut t: Trace, at_ms: u64) fails { Error }
+```
+
+### Trace.redirect_wait_ms
+
+Sum gaps preceding redirects that have started. Added to retry wait, this equals total wait.
+
+```text
+pub fn Trace.redirect_wait_ms(t: Trace) -> u64
+```
+
+### Trace.retry_wait_ms
+
+Sum gaps preceding retries that have started.
+
+```text
+pub fn Trace.retry_wait_ms(t: Trace) -> u64
+```
+
+### Trace.started
+
+Count completed exchanges plus any active attempt. Planned retries do not count.
+
+```text
+pub fn Trace.started(t: Trace) -> u64
+```
+
 ### Attempt.duration_ms
 
 Time from starting the attempt through response or failure.
@@ -146,6 +210,12 @@ pub fn Trace.wait_ms(t: Trace) -> u64
 ```
 
 ## Types and errors
+
+### Phase
+
+```text
+pub enum Phase { Ready, Active, Waiting(Next), Finished }
+```
 
 ### Attempt
 
